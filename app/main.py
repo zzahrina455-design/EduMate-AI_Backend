@@ -12,7 +12,10 @@ from app.api.student_chat_routes import router as student_chat_router
 # =========================
 # INISIALISASI DATABASE
 # =========================
-Base.metadata.create_all(bind=engine)
+try:
+    Base.metadata.create_all(bind=engine)
+except Exception as e:
+    print(f"Warning: create_all skipped/failed: {e}")
 
 # =========================
 # INISIALISASI APLIKASI
@@ -27,6 +30,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "https://edumateai1.vercel.app",
     ],
     allow_credentials=True,
     allow_methods=["*"],
