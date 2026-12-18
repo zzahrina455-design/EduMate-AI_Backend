@@ -32,6 +32,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # Maksimal 1 bulan (30 hari) dari saat pengguna bertanya
 MAX_DEADLINE_DAYS = 30
+PENDING_LOW_PREFIX = "__PENDING_LOW_MATCH__:"
 
 MONTH_MAP = {
     "jan": 1,
@@ -73,7 +74,6 @@ MONTH_MAP = {
     "december": 12,
 }
 
-# Kata kunci WAJIB (minimal satu harus ada)
 COMPETITION_KEYWORDS = (
     "lomba",
     "kompetisi",
@@ -102,7 +102,6 @@ COMPETITION_KEYWORDS = (
     "startup",
 )
 
-# Kata kunci yang WAJIB DITOLAK jika dominan (non-lomba)
 REJECT_KEYWORDS = (
     "webinar",
     "seminar",
@@ -125,7 +124,6 @@ REJECT_KEYWORDS = (
     "open recruitment",
 )
 
-# Kata kunci audiens
 MAHASISWA_KEYWORDS = (
     "mahasiswa",
     "mahasiswi",
@@ -172,11 +170,6 @@ def _sanitize_text(value: Optional[str]) -> str:
 
 
 def _get_user_audience(user: User) -> str:
-    """
-    Tentukan audiens dari email register:
-    - Email kampus (.ac.id, .edu, student., dll.) -> 'mahasiswa'
-    - Selain email kampus (@gmail.com, dll.) -> 'siswa'
-    """
     email = _sanitize_text(getattr(user, "email", "")).lower()
     if "@" not in email:
         return "siswa"
@@ -194,9 +187,6 @@ def _get_user_audience(user: User) -> str:
 
 
 def _detect_competition_audience(text: str, explicit_level: str = "") -> str:
-    """
-    Deteksi apakah lomba ditujukan untuk 'mahasiswa', 'siswa', atau 'umum'.
-    """
     combined = f"{text} {explicit_level}".lower()
     is_mhs = any(k in combined for k in MAHASISWA_KEYWORDS)
     is_siswa = any(k in combined for k in SISWA_KEYWORDS)
@@ -205,20 +195,16 @@ def _detect_competition_audience(text: str, explicit_level: str = "") -> str:
         return "mahasiswa"
     if is_siswa and not is_mhs:
         return "siswa"
-    if is_mhs and is_siswa:
-        return "umum"
     return "umum"
 
 
 def _is_valid_competition(caption: str) -> bool:
-    """Filter ketat: hanya kompetisi/lomba/pendanaan, tolak webinar/seminar/dll."""
     lower = caption.lower()
     has_comp = any(k in lower for k in COMPETITION_KEYWORDS)
     has_reject = any(k in lower for k in REJECT_KEYWORDS)
 
     if not has_comp:
         return False
-    # Tolak jika mengandung kata webinar/seminar kecuali memang lomba/pendanaan resmi
     if has_reject and not any(
         strong in lower
         for strong in (
@@ -242,17 +228,10 @@ def _is_valid_competition(caption: str) -> bool:
 
 
 def _extract_deadline_from_caption(caption: str) -> Optional[datetime]:
-    """
-    Ekstrak tanggal deadline asli dari caption postingan Instagram.
-    Contoh yang didukung:
-    - "15 Januari 2027", "20 Des 2026"
-    - "2027-01-15", "15/01/2027", "15-01-2027"
-    """
     text = _sanitize_text(caption)
     if not text:
         return None
 
-    # 1. Prioritaskan baris yang menyebut deadline / pendaftaran / close / tutup
     lines = text.splitlines()
     priority_lines = [
         ln
@@ -381,7 +360,6 @@ def _fetch_apify_competitions() -> list[dict]:
             if not caption or not _is_valid_competition(caption):
                 continue
 
-            # Ambil deadline asli dari field Apify atau ekstrak dari caption (TANPA tanggal default palsu)
             dl_dt = _parse_deadline_dt(
                 row.get("deadline") or row.get("tanggal_deadline")
             )
@@ -433,12 +411,6 @@ def _prune_and_refresh_competitions(
     min_needed: int = 3,
     allow_apify_sync: bool = False,
 ) -> list[Competition]:
-    """
-    1. Hapus lomba dari DB yang deadlinenya sudah lewat (< now),
-       lebih dari 30 hari (> now + 30 hari), atau bukan lomba (webinar).
-    2. Jika kurang, sinkronkan dari dataset Apify (hanya jika allow_apify_sync=True).
-    3. Kembalikan kandidat yang cocok dengan audiens user ('mahasiswa' atau 'siswa').
-    """
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     upper_bound = now + timedelta(days=MAX_DEADLINE_DAYS)
 
@@ -498,7 +470,6 @@ def _prune_and_refresh_competitions(
                 db.query(Competition).order_by(Competition.created_at.desc()).all()
             )
 
-    # Filter ketat berdasarkan audiens user ('mahasiswa' hanya lihat mahasiswa/umum; 'siswa' hanya lihat siswa/umum)
     matched: list[Competition] = []
     for c in remaining:
         comp_aud = _detect_competition_audience(
@@ -553,13 +524,23 @@ def _build_fallback_recommendations(
     competitions: list[Competition],
     excluded_ids: set[str],
     limit: int = 3,
+    default_score: int = 40,
 ) -> list[dict]:
     items = []
     for c in competitions:
         cid = str(c.id)
         if cid in excluded_ids:
             continue
-        score = 65 if len(items) == 0 else 58 if len(items) == 1 else 52
+        score = max(0, min(100, default_score))
+        note = (
+            "Kecocokan di bawah 50%, tidak disarankan karena fokus lomba belum sepenuhnya sesuai proyek."
+            if score < 50
+            else (
+                "Kecocokan pas 50%, perlu penyesuaian proposal/demo sebelum mendaftar."
+                if score == 50
+                else ""
+            )
+        )
         items.append(
             {
                 "id": cid,
@@ -571,7 +552,7 @@ def _build_fallback_recommendations(
                 "instagram_url": _sanitize_text(c.social_media_link),
                 "deadline": _format_deadline(getattr(c, "deadline", None)),
                 "kecocokan_persen": score,
-                "catatan_kurang_cocok": "",
+                "catatan_kurang_cocok": note,
                 "kekurangan_proyek": [
                     "Perlu menyesuaikan ringkasan masalah dengan tema lomba.",
                     "Dokumentasi arsitektur & uji coba masih perlu diperjelas.",
@@ -585,6 +566,30 @@ def _build_fallback_recommendations(
         if len(items) >= limit:
             break
     return items
+
+
+def _load_pending_low_matches(db: Session, user_id: int, session_id: str) -> list[dict]:
+    prev_chats = (
+        db.query(ChatSession)
+        .filter(
+            ChatSession.user_id == user_id,
+            ChatSession.session_id == session_id,
+        )
+        .order_by(ChatSession.created_at.desc())
+        .limit(10)
+        .all()
+    )
+    for chat in prev_chats:
+        raw = chat.response or ""
+        if raw.startswith(PENDING_LOW_PREFIX):
+            try:
+                payload = json.loads(raw[len(PENDING_LOW_PREFIX) :])
+                recs = payload.get("recommendations")
+                if isinstance(recs, list) and recs:
+                    return recs[:3]
+            except Exception:
+                pass
+    return []
 
 
 @router.post("")
@@ -617,6 +622,51 @@ async def ask_ai_student(
             except Exception:
                 pass
 
+        competitions = _prune_and_refresh_competitions(
+            db, audience=user_audience, min_needed=3, allow_apify_sync=True
+        )
+
+        # Langkah 2: Pengguna mengetik "rekomendasikan" untuk menampilkan < 50%
+        if clean_prompt.lower() == "rekomendasikan":
+            low_recs = _load_pending_low_matches(db, current_user.id, active_session_id)
+            if not low_recs and competitions:
+                low_recs = _build_fallback_recommendations(
+                    competitions, excluded_set, limit=3, default_score=40
+                )
+
+            summary_text = (
+                f"Berikut rekomendasi lomba khusus {user_audience} dengan kecocokan di bawah 50% "
+                "beserta catatan ketidakcocokannya (tidak disarankan tanpa penyesuaian besar):"
+                if low_recs
+                else f"Belum ada kandidat lomba tambahan di database untuk kategori {user_audience}."
+            )
+
+            new_chat = ChatSession(
+                session_id=active_session_id,
+                user_id=current_user.id,
+                prompt=clean_prompt,
+                response=json.dumps(
+                    {"summary": summary_text, "recommendations": low_recs},
+                    ensure_ascii=False,
+                ),
+                uploaded_file_path=None,
+            )
+            db.add(new_chat)
+            db.commit()
+            db.refresh(new_chat)
+
+            return {
+                "id": new_chat.id,
+                "session_id": active_session_id,
+                "audience": user_audience,
+                "awaiting_low_match_confirmation": False,
+                "prompt": new_chat.prompt,
+                "response": summary_text,
+                "recommendations": low_recs,
+                "file_path": None,
+                "created_at": new_chat.created_at,
+            }
+
         if file and file.filename:
             file_ext = os.path.splitext(file.filename)[1].lower()
             filename = f"{current_user.id}_{int(datetime.now().timestamp())}{file_ext}"
@@ -638,10 +688,6 @@ async def ask_ai_student(
         if clean_github:
             project_context += _fetch_github_summary(clean_github)
 
-        competitions = _prune_and_refresh_competitions(
-            db, audience=user_audience, min_needed=3, allow_apify_sync=True
-        )
-
         if not competitions:
             warning_msg = (
                 f"Belum ada lomba aktif khusus {user_audience} dengan deadline maksimal 1 bulan ke depan "
@@ -660,6 +706,8 @@ async def ask_ai_student(
             return {
                 "id": new_chat.id,
                 "session_id": active_session_id,
+                "audience": user_audience,
+                "awaiting_low_match_confirmation": False,
                 "prompt": new_chat.prompt,
                 "response": new_chat.response,
                 "recommendations": [],
@@ -684,13 +732,12 @@ async def ask_ai_student(
 
         system_prompt = (
             f"Kamu adalah EduMate AI. Pengguna saat ini adalah **{user_audience.upper()}** "
-            f"(terdeteksi dari email: {current_user.email}). "
-            f"Pilih MAKSIMAL 3 lomba paling cocok khusus untuk **{user_audience}** dari daftar kandidat "
-            "(seperti OLIVIA, GEMASTIK, PKM, WIBAWA, PIMNAS, atau lomba IT/pendanaan lainnya yang aktif maksimal 1 bulan ke depan).\n"
-            "DILARANG merekomendasikan webinar/seminar atau lomba yang bukan untuk kategori pengguna.\n"
+            f"(email: {current_user.email}). Nilai kecocokan proyek mahasiswa/siswa terhadap lomba "
+            "pada daftar kandidat (0-100) secara jujur.\n"
             "ATURAN:\n"
-            "1. Prioritaskan kecocokan > 50%. Jika terpaksa memberi < 50%, isi catatan_kurang_cocok.\n"
-            "2. Kembalikan HANYA JSON valid dengan format:\n"
+            "1. Prioritaskan kecocokan > 50%. Jika tidak ada yang > 50%, nilai yang pas 50% sebagai 50.\n"
+            "2. Jika memang tidak cocok, beri skor < 50 dan isi catatan_kurang_cocok.\n"
+            "3. Kembalikan HANYA JSON valid dengan format:\n"
             "{\n"
             '  "summary": "ringkasan singkat",\n'
             '  "recommendations": [\n'
@@ -725,10 +772,7 @@ async def ask_ai_student(
             parsed = _extract_json_payload(raw_ai)
         except Exception as llm_err:
             print(f"[LLM FALLBACK] {llm_err}")
-            parsed = {
-                "summary": f"Layanan LLM sedang gangguan; menampilkan kandidat aktif khusus {user_audience}.",
-                "recommendations": [],
-            }
+            parsed = {"summary": "", "recommendations": []}
 
         recs = (
             parsed.get("recommendations")
@@ -750,6 +794,12 @@ async def ask_ai_student(
             except Exception:
                 score = 0
             score = max(0, min(100, score))
+
+            note = _sanitize_text(r.get("catatan_kurang_cocok"))
+            if score == 50 and not note:
+                note = "Kecocokan pas 50%, perlu penyesuaian proposal/demo sebelum mendaftar."
+            elif score < 50 and not note:
+                note = "Kecocokan di bawah 50%, tidak disarankan."
 
             normalized_recs.append(
                 {
@@ -773,14 +823,7 @@ async def ask_ai_student(
                         else _format_deadline(r.get("deadline"))
                     ),
                     "kecocokan_persen": score,
-                    "catatan_kurang_cocok": _sanitize_text(
-                        r.get("catatan_kurang_cocok")
-                    )
-                    or (
-                        "Kecocokan di bawah 50%, tidak disarankan."
-                        if score < 50
-                        else ""
-                    ),
+                    "catatan_kurang_cocok": note,
                     "kekurangan_proyek": [
                         _sanitize_text(x)
                         for x in (r.get("kekurangan_proyek") or [])
@@ -794,32 +837,57 @@ async def ask_ai_student(
                 }
             )
 
-        above_50 = [x for x in normalized_recs if x["kecocokan_persen"] > 50]
-        below_50 = [x for x in normalized_recs if x["kecocokan_persen"] <= 50]
-        clean_recs = (above_50 + below_50)[:3]
+        above_50 = [x for x in normalized_recs if x["kecocokan_persen"] > 50][:3]
+        exact_50 = [x for x in normalized_recs if x["kecocokan_persen"] == 50][:3]
+        below_50 = [x for x in normalized_recs if x["kecocokan_persen"] < 50][:3]
 
-        if len(clean_recs) < 3:
-            existing_ids = {str(x["id"]) for x in clean_recs}
-            extra = _build_fallback_recommendations(
-                competitions,
-                excluded_set | existing_ids,
-                limit=3 - len(clean_recs),
+        # Aturan 1: prioritas > 50%; jika kosong, pakai 50% pas dengan catatan
+        if above_50:
+            selected_recs = above_50
+            summary_text = (
+                _sanitize_text(parsed.get("summary"))
+                or f"Berikut rekomendasi lomba khusus {user_audience} dengan kecocokan di atas 50%."
             )
-            clean_recs = (clean_recs + extra)[:3]
-
-        summary_text = (
-            _sanitize_text(parsed.get("summary"))
-            or f"Berikut 3 rekomendasi lomba khusus {user_audience} yang paling sesuai dengan projek Anda."
-        )
+            stored_response = json.dumps(
+                {"summary": summary_text, "recommendations": selected_recs},
+                ensure_ascii=False,
+            )
+            awaiting_confirm = False
+        elif exact_50:
+            selected_recs = exact_50
+            summary_text = (
+                "Tidak ada lomba di database dengan kecocokan di atas 50%. "
+                "Berikut rekomendasi lomba dengan kecocokan 50% beserta catatannya:"
+            )
+            stored_response = json.dumps(
+                {"summary": summary_text, "recommendations": selected_recs},
+                ensure_ascii=False,
+            )
+            awaiting_confirm = False
+        else:
+            # Aturan 2: tidak ada >= 50% -> minta konfirmasi "rekomendasikan"
+            if not below_50:
+                below_50 = _build_fallback_recommendations(
+                    competitions, excluded_set, limit=3, default_score=40
+                )
+            selected_recs = []
+            summary_text = (
+                "Mohon maaf, di database EduMate AI belum ditemukan lomba yang sangat cocok "
+                "(kecocokan >= 50%) untuk proyek Anda saat ini. Jika Anda tetap ingin melihat "
+                "rekomendasi dengan kecocokan di bawah 50% beserta catatannya, silakan ketik "
+                'kembali kata "rekomendasikan".'
+            )
+            stored_response = PENDING_LOW_PREFIX + json.dumps(
+                {"summary": summary_text, "recommendations": below_50},
+                ensure_ascii=False,
+            )
+            awaiting_confirm = True
 
         new_chat = ChatSession(
             session_id=active_session_id,
             user_id=current_user.id,
             prompt=clean_prompt or clean_github or "Analisis berkas",
-            response=json.dumps(
-                {"summary": summary_text, "recommendations": clean_recs},
-                ensure_ascii=False,
-            ),
+            response=stored_response,
             uploaded_file_path=saved_file_path,
         )
 
@@ -838,9 +906,10 @@ async def ask_ai_student(
             "id": new_chat.id,
             "session_id": active_session_id,
             "audience": user_audience,
+            "awaiting_low_match_confirmation": awaiting_confirm,
             "prompt": new_chat.prompt,
             "response": summary_text,
-            "recommendations": clean_recs,
+            "recommendations": selected_recs,
             "file_path": new_chat.uploaded_file_path,
             "created_at": new_chat.created_at,
         }
@@ -873,15 +942,26 @@ async def get_student_chat_history(
     history_data = []
     for chat in chats:
         recs = []
-        summary = chat.response
-        try:
-            parsed = json.loads(chat.response or "{}")
-            if isinstance(parsed, dict):
-                summary = parsed.get("summary") or summary
-                if isinstance(parsed.get("recommendations"), list):
-                    recs = parsed["recommendations"]
-        except Exception:
-            pass
+        raw_resp = chat.response or ""
+        awaiting_confirm = False
+
+        if raw_resp.startswith(PENDING_LOW_PREFIX):
+            awaiting_confirm = True
+            try:
+                parsed = json.loads(raw_resp[len(PENDING_LOW_PREFIX) :])
+                summary = parsed.get("summary") or raw_resp
+            except Exception:
+                summary = raw_resp
+        else:
+            summary = raw_resp
+            try:
+                parsed = json.loads(raw_resp or "{}")
+                if isinstance(parsed, dict):
+                    summary = parsed.get("summary") or summary
+                    if isinstance(parsed.get("recommendations"), list):
+                        recs = parsed["recommendations"]
+            except Exception:
+                pass
 
         history_data.append(
             {
@@ -890,6 +970,7 @@ async def get_student_chat_history(
                 "prompt": chat.prompt,
                 "response": summary,
                 "recommendations": recs,
+                "awaiting_low_match_confirmation": awaiting_confirm,
                 "file_path": chat.uploaded_file_path,
                 "created_at": chat.created_at.isoformat() if chat.created_at else None,
             }
