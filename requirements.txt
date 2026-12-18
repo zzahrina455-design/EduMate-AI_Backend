@@ -11,3 +11,4 @@ httpx
 python-multipart
 email-validator
 apify-client
+groq
