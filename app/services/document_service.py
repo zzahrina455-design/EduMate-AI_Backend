@@ -1,7 +1,4 @@
 import os
-from pypdf import PdfReader
-from docx import Document
-from PIL import Image
 
 
 def extract_text_from_file(file_path: str, file_extension: str) -> str:
@@ -13,6 +10,8 @@ def extract_text_from_file(file_path: str, file_extension: str) -> str:
 
     try:
         if ext == ".pdf":
+            from pypdf import PdfReader
+
             reader = PdfReader(file_path)
             for page in reader.pages:
                 text = page.extract_text()
@@ -20,6 +19,8 @@ def extract_text_from_file(file_path: str, file_extension: str) -> str:
                     extracted_text += text + "\n"
 
         elif ext in [".docx", ".doc"]:
+            from docx import Document
+
             doc = Document(file_path)
             for paragraph in doc.paragraphs:
                 if paragraph.text:
@@ -30,7 +31,14 @@ def extract_text_from_file(file_path: str, file_extension: str) -> str:
                 extracted_text = f.read()
 
         elif ext in [".jpg", ".jpeg", ".png"]:
-            # Teks gambar disederhanakan sebagai penanda konteks gambar
+            # Validasi ringan jika Pillow tersedia; tetap aman walau tidak terpasang
+            try:
+                from PIL import Image
+
+                with Image.open(file_path) as img:
+                    img.verify()
+            except Exception:
+                pass
             extracted_text = f"[Gambar Diunggah: {os.path.basename(file_path)}]"
 
     except Exception as e:
