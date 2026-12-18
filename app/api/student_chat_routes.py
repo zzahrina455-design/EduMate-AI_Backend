@@ -30,8 +30,9 @@ router = APIRouter(prefix="/student/chat", tags=["Student Chat AI"])
 UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "edumate_uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# Maksimal 1 bulan (30 hari) dari saat pengguna bertanya
+# Batas deadline maksimal 30 hari dari hari ini (WIB)
 MAX_DEADLINE_DAYS = 30
+WIB_OFFSET = timedelta(hours=7)
 PENDING_LOW_PREFIX = "__PENDING_LOW_MATCH__:"
 
 MONTH_MAP = {
@@ -169,6 +170,10 @@ def _sanitize_text(value: Optional[str]) -> str:
     )
 
 
+def _now_wib_naive() -> datetime:
+    return (datetime.now(timezone.utc) + WIB_OFFSET).replace(tzinfo=None)
+
+
 def _get_user_audience(user: User) -> str:
     email = _sanitize_text(getattr(user, "email", "")).lower()
     if "@" not in email:
@@ -228,30 +233,13 @@ def _is_valid_competition(caption: str) -> bool:
 
 
 def _extract_deadline_from_caption(caption: str) -> Optional[datetime]:
+    """
+    Ekstrak tanggal deadline asli dari caption IG.
+    Mengutamakan baris deadline/pendaftaran dan mengabaikan baris event/pengumuman.
+    """
     text = _sanitize_text(caption)
     if not text:
         return None
-
-    lines = text.splitlines()
-    priority_lines = [
-        ln
-        for ln in lines
-        if any(
-            k in ln.lower()
-            for k in (
-                "deadline",
-                "dl",
-                "tutup",
-                "close",
-                "batas",
-                "pendaftaran",
-                "registrasi",
-                "s.d",
-                "sd",
-            )
-        )
-    ]
-    search_pool = priority_lines + lines
 
     month_pattern = "|".join(MONTH_MAP.keys())
     regex_text_date = re.compile(
@@ -261,32 +249,74 @@ def _extract_deadline_from_caption(caption: str) -> Optional[datetime]:
     regex_iso = re.compile(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b")
     regex_dmy = re.compile(r"\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b")
 
-    for line in search_pool:
-        m = regex_text_date.search(line)
-        if m:
-            day, mon_str, year = int(m.group(1)), m.group(2).lower(), int(m.group(3))
-            mon = MONTH_MAP.get(mon_str)
-            if mon:
+    ignore_tokens = (
+        "pelaksanaan",
+        "pengumuman",
+        "juara",
+        "awarding",
+        "technical meeting",
+        "tm ",
+        "webinar",
+        "seminar",
+        "grand final",
+    )
+    priority_tokens = (
+        "deadline",
+        "dl",
+        "tutup",
+        "close",
+        "batas akhir",
+        "batas pendaftaran",
+        "registrasi",
+        "pendaftaran",
+        "submission",
+        "submit",
+        "s.d",
+        "sd",
+    )
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    priority_lines = [
+        ln
+        for ln in lines
+        if any(k in ln.lower() for k in priority_tokens)
+        and not any(ig in ln.lower() for ig in ignore_tokens)
+    ]
+    fallback_lines = [
+        ln for ln in lines if not any(ig in ln.lower() for ig in ignore_tokens)
+    ]
+
+    for pool in (priority_lines, fallback_lines):
+        for line in pool:
+            m = regex_text_date.search(line)
+            if m:
+                day, mon_str, year = (
+                    int(m.group(1)),
+                    m.group(2).lower(),
+                    int(m.group(3)),
+                )
+                mon = MONTH_MAP.get(mon_str)
+                if mon:
+                    try:
+                        return datetime(year, mon, day, 23, 59, 59)
+                    except ValueError:
+                        pass
+
+            m = regex_iso.search(line)
+            if m:
+                year, mon, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
                 try:
                     return datetime(year, mon, day, 23, 59, 59)
                 except ValueError:
                     pass
 
-        m = regex_iso.search(line)
-        if m:
-            year, mon, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            try:
-                return datetime(year, mon, day, 23, 59, 59)
-            except ValueError:
-                pass
-
-        m = regex_dmy.search(line)
-        if m:
-            day, mon, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            try:
-                return datetime(year, mon, day, 23, 59, 59)
-            except ValueError:
-                pass
+            m = regex_dmy.search(line)
+            if m:
+                day, mon, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                try:
+                    return datetime(year, mon, day, 23, 59, 59)
+                except ValueError:
+                    pass
 
     return None
 
@@ -301,7 +331,9 @@ def _parse_deadline_dt(raw_deadline) -> Optional[datetime]:
         and hasattr(raw_deadline, "month")
         and hasattr(raw_deadline, "day")
     ):
-        dt = datetime(raw_deadline.year, raw_deadline.month, raw_deadline.day)
+        dt = datetime(
+            raw_deadline.year, raw_deadline.month, raw_deadline.day, 23, 59, 59
+        )
     else:
         text = _sanitize_text(str(raw_deadline))
         if not text:
@@ -310,14 +342,49 @@ def _parse_deadline_dt(raw_deadline) -> Optional[datetime]:
         if extracted:
             return extracted
         normalized = text.replace("Z", "+00:00")
-        try:
-            dt = datetime.fromisoformat(normalized)
-        except ValueError:
-            return None
+        dt = None
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d",
+            "%d-%m-%Y",
+            "%d/%m/%Y",
+        ):
+            try:
+                dt = datetime.strptime(text[:26], fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            try:
+                dt = datetime.fromisoformat(normalized)
+            except ValueError:
+                return None
 
     if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        dt = (dt.astimezone(timezone.utc) + WIB_OFFSET).replace(tzinfo=None)
     return dt
+
+
+def _is_deadline_in_window(
+    raw_deadline, max_days: int = MAX_DEADLINE_DAYS
+) -> tuple[bool, Optional[datetime]]:
+    """
+    Validasi ketat: deadline WAJIB terbaca dan berada dalam [hari_ini_WIB, hari_ini_WIB + max_days].
+    """
+    dt = _parse_deadline_dt(raw_deadline)
+    if dt is None:
+        return False, None
+
+    now = _now_wib_naive()
+    start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    upper_bound = start_of_today + timedelta(
+        days=max_days, hours=23, minutes=59, seconds=59
+    )
+
+    if dt < start_of_today or dt > upper_bound:
+        return False, dt
+    return True, dt
 
 
 def _format_deadline(raw_deadline) -> str:
@@ -325,7 +392,7 @@ def _format_deadline(raw_deadline) -> str:
     if parsed:
         return parsed.strftime("%d %b %Y")
     text = _sanitize_text(str(raw_deadline)) if raw_deadline else ""
-    return text or "Cek postingan IG"
+    return text or "Tidak valid"
 
 
 def _fetch_apify_competitions() -> list[dict]:
@@ -347,10 +414,7 @@ def _fetch_apify_competitions() -> list[dict]:
             if not isinstance(rows, list):
                 return []
 
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        upper_bound = now + timedelta(days=MAX_DEADLINE_DAYS)
         parsed_items: list[dict] = []
-
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -360,12 +424,15 @@ def _fetch_apify_competitions() -> list[dict]:
             if not caption or not _is_valid_competition(caption):
                 continue
 
-            dl_dt = _parse_deadline_dt(
-                row.get("deadline") or row.get("tanggal_deadline")
-            )
+            # Prioritaskan tanggal dari caption; jika tidak ada baru cek field raw
+            dl_dt = _extract_deadline_from_caption(caption)
             if dl_dt is None:
-                dl_dt = _extract_deadline_from_caption(caption)
-            if dl_dt is None or dl_dt < now or dl_dt > upper_bound:
+                dl_dt = _parse_deadline_dt(
+                    row.get("deadline") or row.get("tanggal_deadline")
+                )
+
+            deadline_ok, valid_dt = _is_deadline_in_window(dl_dt, MAX_DEADLINE_DAYS)
+            if not deadline_ok or valid_dt is None:
                 continue
 
             audience = _detect_competition_audience(
@@ -382,7 +449,7 @@ def _fetch_apify_competitions() -> list[dict]:
                     "social_media_link": _sanitize_text(
                         row.get("url") or row.get("postUrl") or row.get("instagram_url")
                     ),
-                    "deadline": dl_dt,
+                    "deadline": valid_dt,
                     "category": (
                         "pendanaan"
                         if any(
@@ -411,22 +478,20 @@ def _prune_and_refresh_competitions(
     min_needed: int = 3,
     allow_apify_sync: bool = False,
 ) -> list[Competition]:
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    upper_bound = now + timedelta(days=MAX_DEADLINE_DAYS)
-
+    """
+    Hapus langsung di DB lomba yang bukan kompetisi/pendanaan atau deadlinenya
+    tidak valid / sudah lewat / > 30 hari ke depan.
+    """
     all_comps = db.query(Competition).order_by(Competition.created_at.desc()).all()
     deleted_any = False
 
     for comp in all_comps:
         full_text = f"{comp.title or ''} {comp.description or ''}"
-        parsed_dl = _parse_deadline_dt(getattr(comp, "deadline", None))
+        deadline_ok, _ = _is_deadline_in_window(
+            getattr(comp, "deadline", None), MAX_DEADLINE_DAYS
+        )
 
-        if not _is_valid_competition(full_text):
-            db.delete(comp)
-            deleted_any = True
-            continue
-
-        if parsed_dl is not None and (parsed_dl < now or parsed_dl > upper_bound):
+        if not _is_valid_competition(full_text) or not deadline_ok:
             db.delete(comp)
             deleted_any = True
 
@@ -472,6 +537,11 @@ def _prune_and_refresh_competitions(
 
     matched: list[Competition] = []
     for c in remaining:
+        deadline_ok, _ = _is_deadline_in_window(
+            getattr(c, "deadline", None), MAX_DEADLINE_DAYS
+        )
+        if not deadline_ok:
+            continue
         comp_aud = _detect_competition_audience(
             f"{c.title or ''} {c.description or ''} {c.requirements or ''}",
             _sanitize_text(getattr(c, "level", None)),
@@ -524,7 +594,7 @@ def _build_fallback_recommendations(
     competitions: list[Competition],
     excluded_ids: set[str],
     limit: int = 3,
-    default_score: int = 40,
+    default_score: int = 42,
 ) -> list[dict]:
     items = []
     for c in competitions:
@@ -533,13 +603,8 @@ def _build_fallback_recommendations(
             continue
         score = max(0, min(100, default_score))
         note = (
-            "Kecocokan di bawah 50%, tidak disarankan karena fokus lomba belum sepenuhnya sesuai proyek."
-            if score < 50
-            else (
-                "Kecocokan pas 50%, perlu penyesuaian proposal/demo sebelum mendaftar."
-                if score == 50
-                else ""
-            )
+            f"Kecocokan {score}% (<= 50%) kurang relevan dengan proyek Anda; "
+            "perlu penyesuaian tema dan bukti implementasi."
         )
         items.append(
             {
@@ -626,19 +691,19 @@ async def ask_ai_student(
             db, audience=user_audience, min_needed=3, allow_apify_sync=True
         )
 
-        # Langkah 2: Pengguna mengetik "rekomendasikan" untuk menampilkan < 50%
+        # Konfirmasi lanjutan: pengguna mengetik "rekomendasikan"
         if clean_prompt.lower() == "rekomendasikan":
             low_recs = _load_pending_low_matches(db, current_user.id, active_session_id)
             if not low_recs and competitions:
                 low_recs = _build_fallback_recommendations(
-                    competitions, excluded_set, limit=3, default_score=40
+                    competitions, excluded_set, limit=3, default_score=42
                 )
 
             summary_text = (
-                f"Berikut rekomendasi lomba khusus {user_audience} dengan kecocokan di bawah 50% "
-                "beserta catatan ketidakcocokannya (tidak disarankan tanpa penyesuaian besar):"
+                f"Berikut rekomendasi lomba khusus {user_audience} dengan kecocokan <= 50% "
+                "(dianggap kurang relevan) beserta catatan ketidakcocokannya:"
                 if low_recs
-                else f"Belum ada kandidat lomba tambahan di database untuk kategori {user_audience}."
+                else f"Belum ada kandidat lomba aktif (deadline <= 30 hari) untuk kategori {user_audience}."
             )
 
             new_chat = ChatSession(
@@ -690,8 +755,8 @@ async def ask_ai_student(
 
         if not competitions:
             warning_msg = (
-                f"Belum ada lomba aktif khusus {user_audience} dengan deadline maksimal 1 bulan ke depan "
-                "di database saat ini."
+                f"Belum ada lomba aktif khusus {user_audience} dengan deadline valid "
+                "maksimal 30 hari ke depan di database saat ini."
             )
             new_chat = ChatSession(
                 session_id=active_session_id,
@@ -732,11 +797,11 @@ async def ask_ai_student(
 
         system_prompt = (
             f"Kamu adalah EduMate AI. Pengguna saat ini adalah **{user_audience.upper()}** "
-            f"(email: {current_user.email}). Nilai kecocokan proyek mahasiswa/siswa terhadap lomba "
-            "pada daftar kandidat (0-100) secara jujur.\n"
+            f"(email: {current_user.email}). Nilai kecocokan proyek terhadap lomba pada daftar "
+            "kandidat (0-100) secara ketat dan realistis. Skor <= 50 berarti kurang relevan.\n"
             "ATURAN:\n"
-            "1. Prioritaskan kecocokan > 50%. Jika tidak ada yang > 50%, nilai yang pas 50% sebagai 50.\n"
-            "2. Jika memang tidak cocok, beri skor < 50 dan isi catatan_kurang_cocok.\n"
+            "1. Utamakan kecocokan > 50%. Jangan menaikkan skor palsu.\n"
+            "2. Jika skor <= 50, isi catatan_kurang_cocok dengan alasan ketidakcocokan.\n"
             "3. Kembalikan HANYA JSON valid dengan format:\n"
             "{\n"
             '  "summary": "ringkasan singkat",\n'
@@ -796,10 +861,8 @@ async def ask_ai_student(
             score = max(0, min(100, score))
 
             note = _sanitize_text(r.get("catatan_kurang_cocok"))
-            if score == 50 and not note:
-                note = "Kecocokan pas 50%, perlu penyesuaian proposal/demo sebelum mendaftar."
-            elif score < 50 and not note:
-                note = "Kecocokan di bawah 50%, tidak disarankan."
+            if score <= 50 and not note:
+                note = f"Kecocokan {score}% (<= 50%) kurang relevan dengan proyek Anda."
 
             normalized_recs.append(
                 {
@@ -837,13 +900,11 @@ async def ask_ai_student(
                 }
             )
 
-        above_50 = [x for x in normalized_recs if x["kecocokan_persen"] > 50][:3]
-        exact_50 = [x for x in normalized_recs if x["kecocokan_persen"] == 50][:3]
-        below_50 = [x for x in normalized_recs if x["kecocokan_persen"] < 50][:3]
+        strong_recs = [x for x in normalized_recs if x["kecocokan_persen"] > 50][:3]
+        weak_recs = [x for x in normalized_recs if x["kecocokan_persen"] <= 50][:3]
 
-        # Aturan 1: prioritas > 50%; jika kosong, pakai 50% pas dengan catatan
-        if above_50:
-            selected_recs = above_50
+        if strong_recs:
+            selected_recs = strong_recs
             summary_text = (
                 _sanitize_text(parsed.get("summary"))
                 or f"Berikut rekomendasi lomba khusus {user_audience} dengan kecocokan di atas 50%."
@@ -853,32 +914,19 @@ async def ask_ai_student(
                 ensure_ascii=False,
             )
             awaiting_confirm = False
-        elif exact_50:
-            selected_recs = exact_50
-            summary_text = (
-                "Tidak ada lomba di database dengan kecocokan di atas 50%. "
-                "Berikut rekomendasi lomba dengan kecocokan 50% beserta catatannya:"
-            )
-            stored_response = json.dumps(
-                {"summary": summary_text, "recommendations": selected_recs},
-                ensure_ascii=False,
-            )
-            awaiting_confirm = False
         else:
-            # Aturan 2: tidak ada >= 50% -> minta konfirmasi "rekomendasikan"
-            if not below_50:
-                below_50 = _build_fallback_recommendations(
-                    competitions, excluded_set, limit=3, default_score=40
+            if not weak_recs:
+                weak_recs = _build_fallback_recommendations(
+                    competitions, excluded_set, limit=3, default_score=42
                 )
             selected_recs = []
             summary_text = (
-                "Mohon maaf, di database EduMate AI belum ditemukan lomba yang sangat cocok "
-                "(kecocokan >= 50%) untuk proyek Anda saat ini. Jika Anda tetap ingin melihat "
-                "rekomendasi dengan kecocokan di bawah 50% beserta catatannya, silakan ketik "
-                'kembali kata "rekomendasikan".'
+                "Mohon maaf, di database EduMate AI belum ada lomba aktif (deadline <= 30 hari) "
+                "dengan kecocokan di atas 50% yang cukup relevan untuk proyek Anda. "
+                'Jika tetap ingin melihat opsi <= 50% beserta catatannya, ketik "rekomendasikan".'
             )
             stored_response = PENDING_LOW_PREFIX + json.dumps(
-                {"summary": summary_text, "recommendations": below_50},
+                {"summary": summary_text, "recommendations": weak_recs},
                 ensure_ascii=False,
             )
             awaiting_confirm = True
@@ -920,6 +968,12 @@ async def ask_ai_student(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Terjadi kesalahan saat memproses pertanyaan: {str(e)}",
         )
+    finally:
+        if saved_file_path and os.path.exists(saved_file_path):
+            try:
+                os.remove(saved_file_path)
+            except Exception as cleanup_err:
+                print(f"[TMP CLEANUP WARNING] {cleanup_err}")
 
 
 @router.get("/history")
