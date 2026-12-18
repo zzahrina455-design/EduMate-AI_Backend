@@ -40,8 +40,7 @@ class SystemSetting(Base):
     id = Column(Integer, primary_key=True, index=True)
     key = Column(String, unique=True, index=True, nullable=False)
     value = Column(String, nullable=False)
-    updated_at = Column(
-        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class UserActivity(Base):
@@ -60,6 +59,7 @@ class ChatSession(Base):
     __tablename__ = "chat_sessions"
 
     id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(String, index=True, nullable=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     prompt = Column(Text, nullable=False)
     response = Column(Text, nullable=False)
@@ -88,6 +88,8 @@ class Competition(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     title = Column(String, nullable=False)
+    category = Column(String, nullable=True)  # pendanaan | kompetisi
+    level = Column(String, nullable=True)  # nasional | internasional
     description = Column(Text, nullable=True)
     requirements = Column(Text, nullable=True)
     deadline = Column(DateTime, nullable=True)
