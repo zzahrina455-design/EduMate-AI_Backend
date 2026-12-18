@@ -13,3 +13,4 @@ email-validator
 apify-client
 groq
 pypdf
+python-docx
