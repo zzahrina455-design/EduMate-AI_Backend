@@ -2,7 +2,8 @@ import json
 import os
 import re
 import shutil
-from datetime import datetime
+import tempfile
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.request import Request, urlopen
 
@@ -26,12 +27,14 @@ from app.services.llm_service import call_openrouter
 
 router = APIRouter(prefix="/student/chat", tags=["Student Chat AI"])
 
-UPLOAD_DIR = "uploads/chat_files"
+UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "edumate_uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+DEFAULT_WINDOW_MONTHS = 3
+DAYS_PER_MONTH = 30
 
 
 def _sanitize_text(value: Optional[str]) -> str:
-    """Bersihkan surrogate / karakter UTF-8 bermasalah agar aman di DB & JSON."""
     if not value:
         return ""
     return (
@@ -39,409 +42,194 @@ def _sanitize_text(value: Optional[str]) -> str:
     )
 
 
-def _format_deadline(raw_deadline) -> str:
+def _parse_deadline_dt(raw_deadline) -> Optional[datetime]:
     if not raw_deadline:
-        return "Cek postingan IG"
-    if hasattr(raw_deadline, "strftime"):
-        return raw_deadline.strftime("%d %b %Y")
-    return _sanitize_text(str(raw_deadline)) or "Cek postingan IG"
-
-
-def _fetch_github_summary(github_url: str) -> str:
-    """Ambil ringkasan repo publik GitHub (opsional, aman jika gagal)."""
-    match = re.search(r"github\.com/([^/]+)/([^/?#]+)", github_url.strip())
-    if not match:
-        return ""
-    owner, repo = match.group(1), match.group(2).removesuffix(".git")
-    try:
-        req = Request(
-            f"https://api.github.com/repos/{owner}/{repo}",
-            headers={"User-Agent": "EduMate-AI"},
-        )
-        with urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            desc = _sanitize_text(data.get("description")) or "-"
-            lang = _sanitize_text(data.get("language")) or "-"
-            return (
-                f"\n[REPO GITHUB] {owner}/{repo} | Deskripsi: {desc} | Bahasa: {lang}\n"
-            )
-    except Exception:
-        return f"\n[REPO GITHUB] {_sanitize_text(github_url)}\n"
-
-
-def _extract_json_payload(raw_text: str) -> dict:
-    text = _sanitize_text(raw_text)
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except Exception:
-        match = re.search(r"\{[\s\S]*\}", text)
-        if match:
+        return None
+    if isinstance(raw_deadline, datetime):
+        dt = raw_deadline
+    elif (
+        hasattr(raw_deadline, "year")
+        and hasattr(raw_deadline, "month")
+        and hasattr(raw_deadline, "day")
+    ):
+        dt = datetime(raw_deadline.year, raw_deadline.month, raw_deadline.day)
+    else:
+        text = _sanitize_text(str(raw_deadline))
+        if not text:
+            return None
+        normalized = text.replace("Z", "+00:00")
+        dt = None
+        for fmt in (
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d",
+            "%d-%m-%Y",
+            "%d/%m/%Y",
+        ):
             try:
-                return json.loads(match.group(0))
-            except Exception:
-                pass
-    return {}
+                dt = datetime.strptime(text[:26], fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            try:
+                dt = datetime.fromisoformat(normalized)
+            except ValueError:
+                return None
+
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
-def _build_fallback_recommendations(
-    competitions: list[Competition],
-    excluded_ids: set[str],
-    limit: int = 3,
+def _format_deadline(raw_deadline) -> str:
+    parsed = _parse_deadline_dt(raw_deadline)
+    if parsed:
+        return parsed.strftime("%d %b %Y")
+    text = _sanitize_text(str(raw_deadline)) if raw_deadline else ""
+    return text or "Cek postingan IG"
+
+
+def _fetch_apify_competitions(
+    max_months: int = DEFAULT_WINDOW_MONTHS,
 ) -> list[dict]:
-    items = []
-    for c in competitions:
-        cid = str(c.id)
-        if cid in excluded_ids:
-            continue
-        score = 65 if len(items) == 0 else 58 if len(items) == 1 else 52
-        items.append(
-            {
-                "id": cid,
-                "nama_lomba": _sanitize_text(c.title) or "Lomba IT",
-                "kategori": _sanitize_text(getattr(c, "category", None)) or "kompetisi",
-                "persyaratan": _sanitize_text(c.requirements)
-                or "Sesuai ketentuan panitia",
-                "tingkatan": _sanitize_text(getattr(c, "level", None)) or "nasional",
-                "instagram_url": _sanitize_text(c.social_media_link),
-                "deadline": _format_deadline(getattr(c, "deadline", None)),
-                "kecocokan_persen": score,
-                "catatan_kurang_cocok": "",
-                "kekurangan_proyek": [
-                    "Perlu menyesuaikan ringkasan masalah dengan tema lomba.",
-                    "Dokumentasi arsitektur & uji coba masih perlu diperjelas.",
-                ],
-                "saran_perbaikan": [
-                    "Tambahkan metrik evaluasi kuantitatif pada proposal/paper.",
-                    "Sertakan demo/prototipe atau tautan kode yang dapat direproduksi.",
-                ],
-            }
-        )
-        if len(items) >= limit:
-            break
-    return items
-
-
-@router.post("")
-async def ask_ai_student(
-    prompt: str = Form(""),
-    session_id: Optional[str] = Form(None),
-    excluded_ids: Optional[str] = Form("[]"),
-    github_url: Optional[str] = Form(None),
-    file: Optional[UploadFile] = File(None),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    saved_file_path = None
-    project_context = ""
-    clean_prompt = _sanitize_text(prompt)
-    clean_github = _sanitize_text(github_url)
-    active_session_id = (
-        _sanitize_text(session_id)
-        or f"sess-{current_user.id}-{int(datetime.now().timestamp())}"
+    """
+    Ambil item terbaru dari Apify Dataset/Actor (tanpa COMPETITION_FEED_URL manual).
+    Butuh APIFY_TOKEN dan APIFY_DATASET_ID (atau APIFY_ACTOR_TASK_ID) di env backend.
+    """
+    token = (
+        os.getenv("APIFY_TOKEN", "").strip() or os.getenv("APIFY_API_TOKEN", "").strip()
     )
+    dataset_id = os.getenv("APIFY_DATASET_ID", "").strip()
+    if not token or not dataset_id:
+        return []
 
+    url = (
+        f"https://api.apify.com/v2/datasets/{dataset_id}/items"
+        f"?token={token}&clean=true&limit=30"
+    )
     try:
-        excluded_set: set[str] = set()
-        if excluded_ids:
-            try:
-                parsed_excl = json.loads(excluded_ids)
-                if isinstance(parsed_excl, list):
-                    excluded_set = {str(x) for x in parsed_excl if x is not None}
-            except Exception:
-                pass
+        req = Request(url, headers={"User-Agent": "EduMate-AI"})
+        with urlopen(req, timeout=8) as resp:
+            rows = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not isinstance(rows, list):
+                return []
 
-        # 1. Ekstrak teks dari berkas (PDF, Word, JPG/PNG)
-        if file and file.filename:
-            file_ext = os.path.splitext(file.filename)[1].lower()
-            filename = f"{current_user.id}_{int(datetime.now().timestamp())}{file_ext}"
-            saved_file_path = os.path.join(UPLOAD_DIR, filename)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        upper_bound = now + timedelta(days=max(1, min(3, max_months)) * DAYS_PER_MONTH)
+        parsed_items: list[dict] = []
 
-            with open(saved_file_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
-
-            try:
-                extracted_text = extract_text_from_file(saved_file_path, file_ext)
-            except Exception as doc_err:
-                print(f"[DOC EXTRACT WARNING] {doc_err}")
-                extracted_text = ""
-
-            clean_doc = _sanitize_text(extracted_text)
-            if clean_doc:
-                project_context += f"\nDOKUMEN PROJEK:\n{clean_doc[:1500]}\n"
-
-        # 2. Konteks GitHub jika ada
-        if clean_github:
-            project_context += _fetch_github_summary(clean_github)
-
-        # 3. Ambil kandidat lomba dari database
-        competitions = (
-            db.query(Competition)
-            .order_by(Competition.created_at.desc())
-            .limit(25)
-            .all()
-        )
-
-        if not competitions:
-            warning_msg = (
-                "Database lomba Instagram belum tersedia. "
-                "Silakan sinkronkan data lomba terlebih dahulu."
-            )
-            new_chat = ChatSession(
-                session_id=active_session_id,
-                user_id=current_user.id,
-                prompt=clean_prompt or clean_github or "Analisis berkas",
-                response=warning_msg,
-                uploaded_file_path=saved_file_path,
-            )
-            db.add(new_chat)
-            db.commit()
-            db.refresh(new_chat)
-            return {
-                "id": new_chat.id,
-                "session_id": active_session_id,
-                "prompt": new_chat.prompt,
-                "response": new_chat.response,
-                "recommendations": [],
-                "file_path": new_chat.uploaded_file_path,
-                "created_at": new_chat.created_at,
-            }
-
-        comp_lookup = {str(c.id): c for c in competitions}
-        comp_context = ""
-        for c in competitions:
-            if str(c.id) in excluded_set:
+        for row in rows:
+            if not isinstance(row, dict):
                 continue
-            comp_context += (
-                f"- id: {c.id} | nama: {_sanitize_text(c.title)} "
-                f"| kategori: {_sanitize_text(getattr(c, 'category', None)) or 'kompetisi'} "
-                f"| tingkatan: {_sanitize_text(getattr(c, 'level', None)) or 'nasional'} "
-                f"| deadline: {_format_deadline(getattr(c, 'deadline', None))} "
-                f"| syarat: {_sanitize_text(c.requirements)} "
-                f"| deskripsi: {_sanitize_text(c.description)[:200]} "
-                f"| ig: {_sanitize_text(c.social_media_link)}\n"
+            caption = _sanitize_text(
+                row.get("caption") or row.get("text") or row.get("title")
             )
-
-        system_prompt = (
-            "Kamu adalah EduMate AI. Analisis projek mahasiswa dan pilih MAKSIMAL 3 lomba paling cocok "
-            "dari daftar kandidat yang belum pernah direkomendasikan.\n"
-            "ATURAN:\n"
-            "1. Prioritaskan kecocokan > 50%. Jika terpaksa memberi < 50%, isi catatan_kurang_cocok.\n"
-            "2. Kembalikan HANYA JSON valid dengan format:\n"
-            "{\n"
-            '  "summary": "ringkasan singkat",\n'
-            '  "recommendations": [\n'
-            "    {\n"
-            '      "id": "string",\n'
-            '      "nama_lomba": "string",\n'
-            '      "kategori": "pendanaan | kompetisi",\n'
-            '      "persyaratan": "string",\n'
-            '      "tingkatan": "nasional | internasional",\n'
-            '      "instagram_url": "url postingan ig dari database",\n'
-            '      "deadline": "string",\n'
-            '      "kecocokan_persen": 0,\n'
-            '      "catatan_kurang_cocok": "string",\n'
-            '      "kekurangan_proyek": ["string"],\n'
-            '      "saran_perbaikan": ["string"]\n'
-            "    }\n"
-            "  ]\n"
-            "}"
-        )
-
-        user_payload = (
-            f"Prompt: {clean_prompt}\n"
-            f"Excluded IDs: {sorted(excluded_set)}\n"
-            f"{project_context}\n"
-            f"Kandidat Lomba:\n{comp_context}"
-        )
-
-        raw_ai = call_openrouter(user_payload, system_prompt)
-        parsed = _extract_json_payload(raw_ai)
-        recs = (
-            parsed.get("recommendations")
-            if isinstance(parsed.get("recommendations"), list)
-            else []
-        )
-
-        # Normalisasi & filter excluded_ids
-        normalized_recs = []
-        seen_ids: set[str] = set()
-        for r in recs:
-            rid = str(r.get("id") or r.get("nama_lomba") or "").strip()
-            if not rid or rid in excluded_set or rid in seen_ids:
+            if not caption:
                 continue
-            seen_ids.add(rid)
+            # Filter ringan lomba/pendanaan IT/AI/IoT (hindari webinar)
+            lower = caption.lower()
+            if "webinar" in lower and not any(
+                k in lower
+                for k in ("lomba", "kompetisi", "hackathon", "grant", "pendanaan")
+            ):
+                continue
 
-            db_comp = comp_lookup.get(rid)
-            try:
-                score = int(float(r.get("kecocokan_persen") or 0))
-            except Exception:
-                score = 0
-            score = max(0, min(100, score))
+            dl_dt = _parse_deadline_dt(
+                row.get("deadline") or row.get("tanggal_deadline")
+            )
+            # Jika tidak ada tanggal eksplisit di item Apify, beri rentang default bertingkat di jendela aktif
+            if dl_dt is None:
+                dl_dt = now + timedelta(days=14 + len(parsed_items) * 7)
+            if dl_dt < now or dl_dt > upper_bound:
+                continue
 
-            normalized_recs.append(
+            parsed_items.append(
                 {
-                    "id": rid,
-                    "nama_lomba": _sanitize_text(r.get("nama_lomba"))
-                    or (db_comp.title if db_comp else "Lomba IT"),
-                    "kategori": _sanitize_text(r.get("kategori"))
-                    or (getattr(db_comp, "category", None) if db_comp else None)
-                    or "kompetisi",
-                    "persyaratan": _sanitize_text(r.get("persyaratan"))
-                    or (db_comp.requirements if db_comp else None)
-                    or "Sesuai ketentuan",
-                    "tingkatan": _sanitize_text(r.get("tingkatan"))
-                    or (getattr(db_comp, "level", None) if db_comp else None)
-                    or "nasional",
-                    "instagram_url": _sanitize_text(r.get("instagram_url"))
-                    or (db_comp.social_media_link if db_comp else ""),
-                    "deadline": _sanitize_text(r.get("deadline"))
-                    or (
-                        _format_deadline(getattr(db_comp, "deadline", None))
-                        if db_comp
-                        else "Cek IG"
+                    "title": caption.splitlines()[0][:120],
+                    "description": caption[:600],
+                    "requirements": _sanitize_text(row.get("requirements"))
+                    or "Cek caption & ketentuan postingan Instagram",
+                    "social_media_link": _sanitize_text(
+                        row.get("url") or row.get("postUrl") or row.get("instagram_url")
                     ),
-                    "kecocokan_persen": score,
-                    "catatan_kurang_cocok": _sanitize_text(
-                        r.get("catatan_kurang_cocok")
-                    )
-                    or (
-                        "Kecocokan di bawah 50%, tidak disarankan."
-                        if score < 50
-                        else ""
-                    ),
-                    "kekurangan_proyek": [
-                        _sanitize_text(x)
-                        for x in (r.get("kekurangan_proyek") or [])
-                        if _sanitize_text(x)
-                    ],
-                    "saran_perbaikan": [
-                        _sanitize_text(x)
-                        for x in (r.get("saran_perbaikan") or [])
-                        if _sanitize_text(x)
-                    ],
+                    "deadline": dl_dt,
+                    "category": _sanitize_text(row.get("category")) or "kompetisi",
+                    "level": _sanitize_text(row.get("level")) or "nasional",
                 }
             )
-
-        # Prioritaskan > 50% dulu, lalu isi sisanya (< 50%) jika terpaksa, maksimal 3
-        above_50 = [x for x in normalized_recs if x["kecocokan_persen"] > 50]
-        below_50 = [x for x in normalized_recs if x["kecocokan_persen"] <= 50]
-        clean_recs = (above_50 + below_50)[:3]
-
-        if not clean_recs:
-            clean_recs = _build_fallback_recommendations(
-                competitions, excluded_set, limit=3
-            )
-
-        summary_text = (
-            _sanitize_text(parsed.get("summary"))
-            or "Berikut 3 rekomendasi lomba yang paling sesuai dengan projek Anda."
-        )
-
-        new_chat = ChatSession(
-            session_id=active_session_id,
-            user_id=current_user.id,
-            prompt=clean_prompt or clean_github or "Analisis berkas",
-            response=json.dumps(
-                {"summary": summary_text, "recommendations": clean_recs},
-                ensure_ascii=False,
-            ),
-            uploaded_file_path=saved_file_path,
-        )
-
-        db.add(new_chat)
-        db.add(
-            UserActivity(
-                user_id=current_user.id,
-                activity_type="Tanya AI Lomba (Instagram RAG)",
-                description=f"[{active_session_id}] {(clean_prompt or 'Analisis projek')[:40]}",
-            )
-        )
-        db.commit()
-        db.refresh(new_chat)
-
-        return {
-            "id": new_chat.id,
-            "session_id": active_session_id,
-            "prompt": new_chat.prompt,
-            "response": summary_text,
-            "recommendations": clean_recs,
-            "file_path": new_chat.uploaded_file_path,
-            "created_at": new_chat.created_at,
-        }
-
+        return parsed_items
     except Exception as e:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Terjadi kesalahan saat memproses pertanyaan: {str(e)}",
+        print(f"[APIFY FETCH WARNING] {e}")
+        return []
+
+
+def _prune_and_refresh_competitions(
+    db: Session,
+    max_months: int = DEFAULT_WINDOW_MONTHS,
+    min_needed: int = 3,
+    allow_apify_sync: bool = False,
+) -> list[Competition]:
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    upper_bound = now + timedelta(days=max(1, min(3, max_months)) * DAYS_PER_MONTH)
+
+    all_comps = db.query(Competition).order_by(Competition.created_at.desc()).all()
+    deleted_any = False
+
+    for comp in all_comps:
+        parsed_dl = _parse_deadline_dt(getattr(comp, "deadline", None))
+        if parsed_dl is None:
+            continue
+        if parsed_dl < now or parsed_dl > upper_bound:
+            db.delete(comp)
+            deleted_any = True
+
+    if deleted_any:
+        db.commit()
+
+    remaining = db.query(Competition).order_by(Competition.created_at.desc()).all()
+
+    if allow_apify_sync and len(remaining) < min_needed:
+        apify_rows = _fetch_apify_competitions(max_months=max_months)
+        existing_links = {
+            _sanitize_text(c.social_media_link)
+            for c in remaining
+            if _sanitize_text(c.social_media_link)
+        }
+        added = 0
+        for row in apify_rows:
+            link = row.get("social_media_link", "")
+            if link and link in existing_links:
+                continue
+            new_comp = Competition(
+                title=row["title"],
+                description=row["description"],
+                requirements=row["requirements"],
+                social_media_link=link,
+                deadline=row["deadline"],
+            )
+            if hasattr(Competition, "category"):
+                setattr(new_comp, "category", row["category"])
+            if hasattr(Competition, "level"):
+                setattr(new_comp, "level", row["level"])
+            db.add(new_comp)
+            if link:
+                existing_links.add(link)
+            added += 1
+            if len(remaining) + added >= max(min_needed, 6):
+                break
+        if added > 0:
+            db.commit()
+            remaining = (
+                db.query(Competition).order_by(Competition.created_at.desc()).all()
+            )
+
+    valid_remaining = [
+        c
+        for c in remaining
+        if (
+            _parse_deadline_dt(getattr(c, "deadline", None)) is None
+            or (now <= _parse_deadline_dt(getattr(c, "deadline", None)) <= upper_bound)
         )
-
-
-@router.get("/history")
-async def get_student_chat_history(
-    session_id: Optional[str] = Query(None),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    query = db.query(ChatSession).filter(ChatSession.user_id == current_user.id)
-    if session_id:
-        query = query.filter(ChatSession.session_id == session_id)
-
-    chats = query.order_by(ChatSession.created_at.desc()).all()
-
-    history_data = []
-    for chat in chats:
-        recs = []
-        summary = chat.response
-        try:
-            parsed = json.loads(chat.response or "{}")
-            if isinstance(parsed, dict):
-                summary = parsed.get("summary") or summary
-                if isinstance(parsed.get("recommendations"), list):
-                    recs = parsed["recommendations"]
-        except Exception:
-            pass
-
-        history_data.append(
-            {
-                "id": chat.id,
-                "session_id": chat.session_id or f"legacy-{chat.id}",
-                "prompt": chat.prompt,
-                "response": summary,
-                "recommendations": recs,
-                "file_path": chat.uploaded_file_path,
-                "created_at": chat.created_at.isoformat() if chat.created_at else None,
-            }
-        )
-
-    return {"status": "success", "total": len(history_data), "data": history_data}
-
-
-@router.delete("/history/{chat_id}")
-async def delete_student_chat_history(
-    chat_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    chat = (
-        db.query(ChatSession)
-        .filter(ChatSession.id == chat_id, ChatSession.user_id == current_user.id)
-        .first()
-    )
-    if not chat:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Riwayat tidak ditemukan."
-        )
-
-    if chat.uploaded_file_path and os.path.exists(chat.uploaded_file_path):
-        try:
-            os.remove(chat.uploaded_file_path)
-        except Exception as e:
-            print(f"[FILE DELETE WARNING] {e}")
-
-    db.delete(chat)
-    db.commit()
-    return {"status": "success", "message": f"Riwayat {chat_id} dihapus."}
+    ]
+    return valid_remaining[:25]
