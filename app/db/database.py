@@ -9,13 +9,21 @@ raw_database_url = os.getenv("DATABASE_URL", "").strip()
 if not raw_database_url:
     raise RuntimeError("DATABASE_URL belum diatur di .env atau Environment Variables")
 
-# Normalisasi jika ada URL berawalan postgres://
-DATABASE_URL = raw_database_url.replace("postgres://", "postgresql://", 1)
+# Normalisasi prefix Neon / SQLAlchemy agar selalu memakai psycopg2
+DATABASE_URL = raw_database_url
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL.startswith("postgresql+psycopg://"):
+    DATABASE_URL = DATABASE_URL.replace(
+        "postgresql+psycopg://", "postgresql+psycopg2://", 1
+    )
 
 engine = create_engine(
     DATABASE_URL,
-    pool_pre_ping=True,  # Cek koneksi sebelum dipakai agar tidak gagal setelah Neon idle
-    pool_recycle=300,  # Refresh koneksi berkala
+    pool_pre_ping=True,
+    pool_recycle=300,
     pool_size=5,
     max_overflow=10,
 )
