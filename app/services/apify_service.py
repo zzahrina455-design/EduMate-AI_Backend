@@ -419,6 +419,21 @@ async def fetch_and_store_instagram_competitions(
                 }
             )
 
+        # Gabungkan kandidat dari Tavily & Serper sebelum disimpan ke DB
+        from app.services.multi_source_competition_service import (
+            collect_extra_competition_candidates,
+        )
+
+        extra_candidates = collect_extra_competition_candidates()
+        seen_urls = {c["social_media_link"] for c in valid_candidates}
+        for extra in extra_candidates:
+            extra_dt = extra["deadline"].replace(tzinfo=timezone.utc)
+            if extra["social_media_link"] not in seen_urls and (
+                now <= extra_dt <= max_deadline
+            ):
+                valid_candidates.append(extra)
+                seen_urls.add(extra["social_media_link"])
+
         new_count = 0
         updated_count = 0
 
