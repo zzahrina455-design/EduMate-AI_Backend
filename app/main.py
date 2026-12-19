@@ -9,6 +9,12 @@ from app.api.admin_routes import router as admin_router
 from app.api.student_routes import router as student_router
 from app.api.student_chat_routes import router as student_chat_router
 
+try:
+    from app.api.practice_routes import router as practice_router
+except Exception as e:
+    practice_router = None
+    print(f"Warning: practice_router skipped/failed: {e}")
+
 # =========================
 # INISIALISASI DATABASE
 # =========================
@@ -44,6 +50,9 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(student_router)
 app.include_router(student_chat_router)
+
+if practice_router is not None:
+    app.include_router(practice_router, prefix="/api")
 
 
 # =========================

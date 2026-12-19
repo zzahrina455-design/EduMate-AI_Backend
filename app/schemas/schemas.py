@@ -2,10 +2,10 @@ from pydantic import BaseModel, EmailStr
 from typing import Optional, List
 from datetime import datetime
 
-
 # ==========================================
 # 1. AUTH SCHEMAS
 # ==========================================
+
 
 class UserRegister(BaseModel):
     name: str
@@ -30,6 +30,7 @@ class TokenData(BaseModel):
 # ==========================================
 # 2. USER & PROFILE SCHEMAS
 # ==========================================
+
 
 class UserUpdateProfile(BaseModel):
     name: Optional[str] = None
@@ -92,6 +93,7 @@ class UserProfileResponse(UserProfileBase):
 # ==========================================
 # 3. ADMIN DASHBOARD SCHEMAS
 # ==========================================
+
 
 class AdminDashboardStats(BaseModel):
     total_users: int
