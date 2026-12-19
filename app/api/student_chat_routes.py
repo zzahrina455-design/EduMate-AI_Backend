@@ -35,6 +35,18 @@ MAX_DEADLINE_DAYS = 30
 WIB_OFFSET = timedelta(hours=7)
 PENDING_LOW_PREFIX = "__PENDING_LOW_MATCH__:"
 
+ALLOWED_CHAT_DOC_EXTENSIONS = {".pdf", ".doc", ".docx", ".txt", ".md"}
+BLOCKED_CHAT_IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".heic",
+    ".heif",
+}
+
 MONTH_MAP = {
     "jan": 1,
     "januari": 1,
@@ -168,6 +180,29 @@ def _sanitize_text(value: Optional[str]) -> str:
     return (
         value.encode("utf-8", errors="ignore").decode("utf-8", errors="ignore").strip()
     )
+
+
+def _validate_upload_not_image(file: UploadFile) -> str:
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    content_type = (file.content_type or "").lower()
+
+    if content_type.startswith("image/") or ext in BLOCKED_CHAT_IMAGE_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Pengunggahan foto/gambar tidak didukung. "
+                "Silakan kirim teks, dokumen PDF/Word, atau tautan GitHub."
+            ),
+        )
+    if ext not in ALLOWED_CHAT_DOC_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Format berkas tidak didukung. "
+                "Hanya dokumen .pdf, .doc, .docx, .txt, atau .md."
+            ),
+        )
+    return ext
 
 
 def _now_wib_naive() -> datetime:
@@ -424,7 +459,6 @@ def _fetch_apify_competitions() -> list[dict]:
             if not caption or not _is_valid_competition(caption):
                 continue
 
-            # Prioritaskan tanggal dari caption; jika tidak ada baru cek field raw
             dl_dt = _extract_deadline_from_caption(caption)
             if dl_dt is None:
                 dl_dt = _parse_deadline_dt(
@@ -733,7 +767,7 @@ async def ask_ai_student(
             }
 
         if file and file.filename:
-            file_ext = os.path.splitext(file.filename)[1].lower()
+            file_ext = _validate_upload_not_image(file)
             filename = f"{current_user.id}_{int(datetime.now().timestamp())}{file_ext}"
             saved_file_path = os.path.join(UPLOAD_DIR, filename)
 
@@ -742,6 +776,11 @@ async def ask_ai_student(
 
             try:
                 extracted_text = extract_text_from_file(saved_file_path, file_ext)
+            except ValueError as doc_err:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(doc_err),
+                )
             except Exception as doc_err:
                 print(f"[DOC EXTRACT WARNING] {doc_err}")
                 extracted_text = ""
@@ -802,7 +841,9 @@ async def ask_ai_student(
             "ATURAN:\n"
             "1. Utamakan kecocokan > 50%. Jangan menaikkan skor palsu.\n"
             "2. Jika skor <= 50, isi catatan_kurang_cocok dengan alasan ketidakcocokan.\n"
-            "3. Kembalikan HANYA JSON valid dengan format:\n"
+            "3. DILARANG membuat asumsi tentang isi gambar atau file yang tidak ada di teks. "
+            "Jika data proyek kosong/kurang, jelaskan apa yang kurang tanpa mengarang lomba.\n"
+            "4. Kembalikan HANYA JSON valid dengan format:\n"
             "{\n"
             '  "summary": "ringkasan singkat",\n'
             '  "recommendations": [\n'
@@ -962,6 +1003,9 @@ async def ask_ai_student(
             "created_at": new_chat.created_at,
         }
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(

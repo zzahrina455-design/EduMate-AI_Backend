@@ -1,5 +1,17 @@
 import os
 
+ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".doc", ".docx", ".txt", ".md"}
+BLOCKED_IMAGE_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".heic",
+    ".heif",
+}
+
 
 def _sanitize_utf8(text: str) -> str:
     if not text:
@@ -13,9 +25,18 @@ def extract_text_from_file(
     max_chars: int = 6000,
 ) -> str:
     """
-    Mengekstrak teks dari file PDF, DOCX/DOC, TXT/MD, atau Gambar secara aman.
+    Mengekstrak teks dari dokumen PDF, DOCX/DOC, atau TXT/MD saja.
+    File gambar ditolak agar tidak memicu asumsi/halusinasi pada LLM teks.
     """
     ext = (file_extension or "").lower()
+    if ext in BLOCKED_IMAGE_EXTENSIONS:
+        raise ValueError(
+            "Pengunggahan foto/gambar tidak didukung. "
+            "Gunakan dokumen PDF/Word atau tautan GitHub."
+        )
+    if ext not in ALLOWED_DOCUMENT_EXTENSIONS:
+        raise ValueError(f"Format berkas tidak didukung: {ext or 'tidak diketahui'}")
+
     chunks: list[str] = []
     total_chars = 0
 
@@ -51,7 +72,6 @@ def extract_text_from_file(
                 chunks.append(piece)
                 total_chars += len(piece)
 
-            # Ambil juga isi tabel di DOCX jika ada
             for table in doc.tables:
                 if total_chars >= max_chars:
                     break
@@ -69,7 +89,6 @@ def extract_text_from_file(
                     total_chars += len(piece)
 
         elif ext == ".doc":
-            # Fallback ekstraksi teks mentah untuk .doc lama (bukan XML .docx)
             with open(file_path, "rb") as f:
                 raw_bytes = f.read()
             decoded = _sanitize_utf8(raw_bytes.decode("latin-1", errors="ignore"))
@@ -83,22 +102,8 @@ def extract_text_from_file(
                 content = _sanitize_utf8(f.read())
             chunks.append(content[:max_chars])
 
-        elif ext in [".jpg", ".jpeg", ".png"]:
-            filename = os.path.basename(file_path)
-            info = f"[Gambar Diunggah: {filename}]"
-            try:
-                from PIL import Image
-
-                with Image.open(file_path) as img:
-                    img.verify()
-                with Image.open(file_path) as img:
-                    w, h = img.size
-                    info = f"[Gambar Diunggah: {filename} | Format: {img.format} | Ukuran: {w}x{h}px]"
-            except Exception:
-                pass
-            chunks.append(info)
-
     except Exception as e:
         print(f"[DOCUMENT PARSE ERROR] Gagal mengekstrak {file_path}: {e}")
+        raise
 
     return _sanitize_utf8("\n".join(chunks)).strip()
