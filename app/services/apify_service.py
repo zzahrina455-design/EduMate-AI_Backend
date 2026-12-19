@@ -313,16 +313,38 @@ async def fetch_and_store_instagram_competitions(
     client = ApifyClient(APIFY_API_KEY)
 
     target_urls = [
+        # Akun agregator lomba lintas bidang
         "https://www.instagram.com/infokompetisi/",
         "https://www.instagram.com/lombamahasiswa.id/",
+        "https://www.instagram.com/infolomba/",
+        "https://www.instagram.com/infolomba.id/",
+        # Tagar umum & lintas bidang
+        "https://www.instagram.com/explore/tags/infolomba/",
+        "https://www.instagram.com/explore/tags/lombamahasiswa/",
+        "https://www.instagram.com/explore/tags/lombasma/",
+        "https://www.instagram.com/explore/tags/lombapelajar/",
+        "https://www.instagram.com/explore/tags/lombabisnis/",
+        "https://www.instagram.com/explore/tags/businessplancompetition/",
+        "https://www.instagram.com/explore/tags/lombaesai/",
+        "https://www.instagram.com/explore/tags/lombakarya/",
+        "https://www.instagram.com/explore/tags/lombalkti/",
+        "https://www.instagram.com/explore/tags/lombaposter/",
+        "https://www.instagram.com/explore/tags/lombadesain/",
+        "https://www.instagram.com/explore/tags/lombafotografi/",
+        "https://www.instagram.com/explore/tags/lombavideo/",
+        "https://www.instagram.com/explore/tags/lombadebat/",
+        "https://www.instagram.com/explore/tags/lombapkm/",
+        "https://www.instagram.com/explore/tags/pendanaanmahasiswa/",
+        # Tagar TI & teknologi
         "https://www.instagram.com/explore/tags/gemastik/",
         "https://www.instagram.com/explore/tags/lombait/",
         "https://www.instagram.com/explore/tags/hackathonindonesia/",
         "https://www.instagram.com/explore/tags/iotindonesia/",
+        "https://www.instagram.com/explore/tags/lombauiux/",
     ]
 
     now = datetime.now(timezone.utc)
-    max_deadline = now + timedelta(days=30)
+    max_deadline = now + timedelta(days=90)
 
     try:
         run = client.actor("apify/instagram-scraper").call(

@@ -43,7 +43,7 @@ async def update_profile(
 @router.get("/competitions")
 async def get_competitions(db: Session = Depends(get_db)):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    max_deadline = now + timedelta(days=30)
+    max_deadline = now + timedelta(days=90)
 
     competitions = (
         db.query(Competition)
@@ -81,7 +81,7 @@ async def reload_competitions_daily(
     """
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     start_of_day = datetime(now.year, now.month, now.day)
-    max_deadline = now + timedelta(days=30)
+    max_deadline = now + timedelta(days=90)
 
     latest_comp = db.query(Competition).order_by(Competition.id.desc()).first()
     created_at = getattr(latest_comp, "created_at", None)
