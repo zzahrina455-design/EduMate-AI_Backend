@@ -76,34 +76,13 @@ async def reload_competitions_daily(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Memperbarui lomba di database saat tombol reload ditekan di beranda.
-    Jika sudah diperbarui hari ini dan force=false, kembalikan data yang ada.
+    Memperbarui lomba di database setiap kali tombol reload ditekan di beranda
+    (tanpa batas/cache harian).
     """
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    start_of_day = datetime(now.year, now.month, now.day)
     max_deadline = now + timedelta(days=90)
 
-    latest_comp = db.query(Competition).order_by(Competition.id.desc()).first()
-    created_at = getattr(latest_comp, "created_at", None)
-
-    already_updated_today = (
-        isinstance(created_at, datetime) and created_at >= start_of_day
-    )
-
-    if already_updated_today and not force:
-        competitions = (
-            db.query(Competition)
-            .filter(Competition.deadline >= now, Competition.deadline <= max_deadline)
-            .order_by(Competition.deadline.asc())
-            .all()
-        )
-        return {
-            "refreshed": False,
-            "message": "Lomba sudah diperbarui untuk hari ini.",
-            "competitions": competitions,
-        }
-
-    result = await fetch_and_store_instagram_competitions(db, force_refresh=True)
+    result = await fetch_and_store_instagram_competitions(db, force_refresh=False)
     competitions = (
         db.query(Competition)
         .filter(Competition.deadline >= now, Competition.deadline <= max_deadline)
