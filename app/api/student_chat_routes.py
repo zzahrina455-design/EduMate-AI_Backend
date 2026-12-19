@@ -277,10 +277,6 @@ def _is_valid_competition(caption: str) -> bool:
 
 
 def _extract_deadline_from_caption(caption: str) -> Optional[datetime]:
-    """
-    Ekstrak tanggal deadline asli dari caption IG.
-    Mengutamakan baris deadline/pendaftaran dan mengabaikan baris event/pengumuman.
-    """
     text = _sanitize_text(caption)
     if not text:
         return None
@@ -413,9 +409,6 @@ def _parse_deadline_dt(raw_deadline) -> Optional[datetime]:
 def _is_deadline_in_window(
     raw_deadline, max_days: int = MAX_DEADLINE_DAYS
 ) -> tuple[bool, Optional[datetime]]:
-    """
-    Validasi ketat: deadline WAJIB terbaca dan berada dalam [hari_ini_WIB, hari_ini_WIB + max_days].
-    """
     dt = _parse_deadline_dt(raw_deadline)
     if dt is None:
         return False, None
@@ -523,10 +516,6 @@ def _live_search_instagram_competitions(
     max_days: int = MAX_DEADLINE_DAYS,
     results_limit: int = 25,
 ) -> list[dict]:
-    """
-    Fallback live search ke Instagram via Apify saat kandidat DB tidak ada/tidak cocok.
-    Mengembalikan kandidat terformat (tidak mengarang deadline).
-    """
     apify_key = (
         os.getenv("APIFY_API_KEY")
         or os.getenv("APIFY_TOKEN")
@@ -603,8 +592,7 @@ def _live_search_instagram_competitions(
                     "title": title,
                     "description": caption[:600],
                     "requirements": (
-                        f"Sumber live Instagram (estimasi {prob}%). "
-                        "Cek detail persyaratan pada postingan."
+                        "Sumber live Instagram. Cek detail persyaratan pada postingan."
                     ),
                     "social_media_link": url,
                     "deadline": dl_utc.replace(tzinfo=None),
@@ -631,7 +619,6 @@ def _live_search_instagram_competitions(
 
 
 def _upsert_live_competitions(db: Session, live_items: list[dict]) -> None:
-    """Upsert kandidat live Instagram ke tabel Competition tanpa menghapus data aktif lain."""
     for item in live_items:
         url = _sanitize_text(item.get("social_media_link"))
         if not url:
@@ -672,10 +659,6 @@ def _prune_and_refresh_competitions(
     min_needed: int = 3,
     allow_apify_sync: bool = False,
 ) -> list[Competition]:
-    """
-    Hapus langsung di DB lomba yang bukan kompetisi/pendanaan atau deadlinenya
-    tidak valid / sudah lewat / > 30 hari ke depan.
-    """
     all_comps = db.query(Competition).order_by(Competition.created_at.desc()).all()
     deleted_any = False
 
@@ -885,7 +868,6 @@ async def ask_ai_student(
             db, audience=user_audience, min_needed=3, allow_apify_sync=True
         )
 
-        # Konfirmasi lanjutan: pengguna mengetik "rekomendasikan"
         if clean_prompt.lower() == "rekomendasikan":
             low_recs = _load_pending_low_matches(db, current_user.id, active_session_id)
             if not low_recs and competitions:
@@ -973,7 +955,8 @@ async def ask_ai_student(
             "kandidat (0-100) secara ketat dan realistis. Skor <= 50 berarti kurang relevan.\n"
             "ATURAN:\n"
             "1. Utamakan kecocokan > 50%. Jangan menaikkan skor palsu.\n"
-            "2. Jika skor <= 50, isi catatan_kurang_cocok dengan alasan ketidakcocokan.\n"
+            "2. Jika skor <= 50, isi catatan_kurang_cocok dengan alasan ketidakcocokan. "
+            'Jika skor > 50, kosongkan catatan_kurang_cocok ("").\n'
             "3. DILARANG membuat asumsi tentang isi gambar atau file yang tidak ada di teks. "
             "Jika data proyek kosong/kurang, jelaskan apa yang kurang tanpa mengarang lomba.\n"
             "4. Kembalikan HANYA JSON valid dengan format:\n"
@@ -1038,7 +1021,9 @@ async def ask_ai_student(
             score = max(0, min(100, score))
 
             note = _sanitize_text(r.get("catatan_kurang_cocok"))
-            if score <= 50 and not note:
+            if score > 50:
+                note = ""
+            elif not note:
                 note = f"Kecocokan {score}% (<= 50%) kurang relevan dengan proyek Anda."
 
             normalized_recs.append(
@@ -1129,7 +1114,9 @@ async def ask_ai_student(
                                 score = 65
                             score = max(0, min(100, score))
                             note = _sanitize_text(r.get("catatan_kurang_cocok"))
-                            if score <= 50 and not note:
+                            if score > 50:
+                                note = ""
+                            elif not note:
                                 note = (
                                     f"Kecocokan {score}% (<= 50%) kurang relevan "
                                     "dengan proyek Anda."
