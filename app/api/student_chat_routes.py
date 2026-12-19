@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -7,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.request import Request, urlopen
 
+from apify_client import ApifyClient
 from fastapi import (
     APIRouter,
     Depends,
@@ -22,6 +24,13 @@ from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user
 from app.db.database import get_db
 from app.models.models import ChatSession, Competition, User, UserActivity
+from app.services.apify_service import (
+    calculate_match_probability,
+    clean_text,
+    extract_deadline_from_caption,
+    extract_deadline_from_image_urls,
+    extract_image_urls,
+)
 from app.services.document_service import extract_text_from_file
 from app.services.llm_service import call_openrouter
 
@@ -432,7 +441,9 @@ def _format_deadline(raw_deadline) -> str:
 
 def _fetch_apify_competitions() -> list[dict]:
     token = (
-        os.getenv("APIFY_TOKEN", "").strip() or os.getenv("APIFY_API_TOKEN", "").strip()
+        os.getenv("APIFY_TOKEN", "").strip()
+        or os.getenv("APIFY_API_TOKEN", "").strip()
+        or os.getenv("APIFY_API_KEY", "").strip()
     )
     dataset_id = os.getenv("APIFY_DATASET_ID", "").strip()
     if not token or not dataset_id:
@@ -504,6 +515,155 @@ def _fetch_apify_competitions() -> list[dict]:
     except Exception as e:
         print(f"[APIFY FETCH WARNING] {e}")
         return []
+
+
+def _live_search_instagram_competitions(
+    prompt_text: str,
+    audience: str,
+    max_days: int = MAX_DEADLINE_DAYS,
+    results_limit: int = 25,
+) -> list[dict]:
+    """
+    Fallback live search ke Instagram via Apify saat kandidat DB tidak ada/tidak cocok.
+    Mengembalikan kandidat terformat (tidak mengarang deadline).
+    """
+    apify_key = (
+        os.getenv("APIFY_API_KEY")
+        or os.getenv("APIFY_TOKEN")
+        or os.getenv("APIFY_API_TOKEN")
+        or ""
+    ).strip()
+    if not apify_key:
+        return []
+
+    now_utc = datetime.now(timezone.utc)
+    max_dl_utc = now_utc + timedelta(days=max_days)
+
+    query_slug = re.sub(r"[^a-z0-9]+", "", prompt_text.lower())[:24]
+    tags = [
+        "https://www.instagram.com/explore/tags/lombamahasiswa/",
+        "https://www.instagram.com/explore/tags/hackathonindonesia/",
+        "https://www.instagram.com/explore/tags/lombait/",
+    ]
+    if audience == "siswa":
+        tags.insert(0, "https://www.instagram.com/explore/tags/lombasma/")
+    if query_slug and len(query_slug) >= 4:
+        tags.insert(0, f"https://www.instagram.com/explore/tags/{query_slug}/")
+
+    try:
+        client = ApifyClient(apify_key)
+        run = client.actor("apify/instagram-scraper").call(
+            run_input={
+                "directUrls": tags[:4],
+                "resultsLimit": results_limit,
+            }
+        )
+        dataset_id = (
+            getattr(run, "default_dataset_id", None)
+            or getattr(run, "defaultDatasetId", None)
+            or (
+                run.get("default_dataset_id") or run.get("defaultDatasetId")
+                if isinstance(run, dict)
+                else None
+            )
+        )
+        if not dataset_id:
+            return []
+
+        live_items: list[dict] = []
+        for row in client.dataset(dataset_id).iterate_items():
+            caption = clean_text(row.get("caption") or "")
+            url = _sanitize_text(row.get("url") or "")
+            if not caption or not url or not _is_valid_competition(caption):
+                continue
+
+            prob = calculate_match_probability(caption)
+            if prob <= 50:
+                continue
+
+            dl = extract_deadline_from_caption(caption, now_utc)
+            if dl is None:
+                dl = extract_deadline_from_image_urls(extract_image_urls(row), now_utc)
+            if dl is None:
+                continue
+
+            dl_utc = dl if dl.tzinfo else dl.replace(tzinfo=timezone.utc)
+            if not (now_utc <= dl_utc <= max_dl_utc):
+                continue
+
+            comp_aud = _detect_competition_audience(caption)
+            if comp_aud not in (audience, "umum"):
+                continue
+
+            temp_id = "ig-" + hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+            title = caption.splitlines()[0][:120]
+            live_items.append(
+                {
+                    "id": temp_id,
+                    "title": title,
+                    "description": caption[:600],
+                    "requirements": (
+                        f"Sumber live Instagram (estimasi {prob}%). "
+                        "Cek detail persyaratan pada postingan."
+                    ),
+                    "social_media_link": url,
+                    "deadline": dl_utc.replace(tzinfo=None),
+                    "category": (
+                        "pendanaan"
+                        if any(
+                            k in caption.lower()
+                            for k in ("pendanaan", "grant", "hibah", "funding")
+                        )
+                        else "kompetisi"
+                    ),
+                    "level": (
+                        "internasional"
+                        if "internasional" in caption.lower()
+                        or "international" in caption.lower()
+                        else "nasional"
+                    ),
+                }
+            )
+        return live_items[:15]
+    except Exception as err:
+        print(f"[LIVE IG SEARCH WARNING] {err}")
+        return []
+
+
+def _upsert_live_competitions(db: Session, live_items: list[dict]) -> None:
+    """Upsert kandidat live Instagram ke tabel Competition tanpa menghapus data aktif lain."""
+    for item in live_items:
+        url = _sanitize_text(item.get("social_media_link"))
+        if not url:
+            continue
+        try:
+            existing = (
+                db.query(Competition)
+                .filter(Competition.social_media_link == url)
+                .first()
+            )
+            if existing:
+                existing.title = item["title"]
+                existing.description = item["description"]
+                existing.requirements = item["requirements"]
+                existing.deadline = item["deadline"]
+            else:
+                new_comp = Competition(
+                    title=item["title"],
+                    description=item["description"],
+                    requirements=item["requirements"],
+                    social_media_link=url,
+                    deadline=item["deadline"],
+                )
+                if hasattr(Competition, "category"):
+                    setattr(new_comp, "category", item["category"])
+                if hasattr(Competition, "level"):
+                    setattr(new_comp, "level", item["level"])
+                db.add(new_comp)
+            db.commit()
+        except Exception as err:
+            db.rollback()
+            print(f"[LIVE IG UPSERT WARNING] {err}")
 
 
 def _prune_and_refresh_competitions(
@@ -792,33 +952,6 @@ async def ask_ai_student(
         if clean_github:
             project_context += _fetch_github_summary(clean_github)
 
-        if not competitions:
-            warning_msg = (
-                f"Belum ada lomba aktif khusus {user_audience} dengan deadline valid "
-                "maksimal 30 hari ke depan di database saat ini."
-            )
-            new_chat = ChatSession(
-                session_id=active_session_id,
-                user_id=current_user.id,
-                prompt=clean_prompt or clean_github or "Analisis berkas",
-                response=warning_msg,
-                uploaded_file_path=saved_file_path,
-            )
-            db.add(new_chat)
-            db.commit()
-            db.refresh(new_chat)
-            return {
-                "id": new_chat.id,
-                "session_id": active_session_id,
-                "audience": user_audience,
-                "awaiting_low_match_confirmation": False,
-                "prompt": new_chat.prompt,
-                "response": new_chat.response,
-                "recommendations": [],
-                "file_path": new_chat.uploaded_file_path,
-                "created_at": new_chat.created_at,
-            }
-
         comp_lookup = {str(c.id): c for c in competitions}
         comp_context = ""
         for c in competitions:
@@ -873,11 +1006,14 @@ async def ask_ai_student(
         )
 
         parsed = {}
-        try:
-            raw_ai = call_openrouter(user_payload, system_prompt)
-            parsed = _extract_json_payload(raw_ai)
-        except Exception as llm_err:
-            print(f"[LLM FALLBACK] {llm_err}")
+        if comp_context:
+            try:
+                raw_ai = call_openrouter(user_payload, system_prompt)
+                parsed = _extract_json_payload(raw_ai)
+            except Exception as llm_err:
+                print(f"[LLM FALLBACK] {llm_err}")
+                parsed = {"summary": "", "recommendations": []}
+        else:
             parsed = {"summary": "", "recommendations": []}
 
         recs = (
@@ -944,6 +1080,98 @@ async def ask_ai_student(
         strong_recs = [x for x in normalized_recs if x["kecocokan_persen"] > 50][:3]
         weak_recs = [x for x in normalized_recs if x["kecocokan_persen"] <= 50][:3]
 
+        # Fallback: jika di database tidak ada yang cocok (> 50%), cari langsung di Instagram
+        if not strong_recs:
+            live_candidates = _live_search_instagram_competitions(
+                prompt_text=f"{clean_prompt} {project_context[:300]}",
+                audience=user_audience,
+                max_days=MAX_DEADLINE_DAYS,
+                results_limit=25,
+            )
+            if live_candidates:
+                _upsert_live_competitions(db, live_candidates)
+
+                live_lookup: dict[str, dict] = {}
+                live_context = ""
+                for item in live_candidates:
+                    if item["id"] in excluded_set:
+                        continue
+                    live_lookup[item["id"]] = item
+                    live_context += (
+                        f"- id: {item['id']} | nama: {item['title']} "
+                        f"| kategori: {item['category']} | tingkatan: {item['level']} "
+                        f"| deadline: {_format_deadline(item['deadline'])} "
+                        f"| syarat: {item['requirements']} "
+                        f"| deskripsi: {item['description'][:200]} "
+                        f"| ig: {item['social_media_link']}\n"
+                    )
+
+                if live_context:
+                    try:
+                        live_raw = call_openrouter(
+                            f"Kategori Pengguna: {user_audience}\n"
+                            f"Prompt: {clean_prompt}\n"
+                            f"Excluded IDs: {sorted(excluded_set)}\n"
+                            f"{project_context}\n"
+                            f"Kandidat Live Instagram:\n{live_context}",
+                            system_prompt,
+                        )
+                        live_parsed = _extract_json_payload(live_raw)
+                        for r in live_parsed.get("recommendations") or []:
+                            rid = str(r.get("id") or "").strip()
+                            src = live_lookup.get(rid)
+                            if not src or rid in seen_ids:
+                                continue
+                            seen_ids.add(rid)
+                            try:
+                                score = int(float(r.get("kecocokan_persen") or 65))
+                            except Exception:
+                                score = 65
+                            score = max(0, min(100, score))
+                            note = _sanitize_text(r.get("catatan_kurang_cocok"))
+                            if score <= 50 and not note:
+                                note = (
+                                    f"Kecocokan {score}% (<= 50%) kurang relevan "
+                                    "dengan proyek Anda."
+                                )
+                            normalized_recs.append(
+                                {
+                                    "id": rid,
+                                    "nama_lomba": _sanitize_text(r.get("nama_lomba"))
+                                    or src["title"],
+                                    "kategori": _sanitize_text(r.get("kategori"))
+                                    or src["category"],
+                                    "persyaratan": _sanitize_text(r.get("persyaratan"))
+                                    or src["requirements"],
+                                    "tingkatan": _sanitize_text(r.get("tingkatan"))
+                                    or src["level"],
+                                    "instagram_url": src["social_media_link"],
+                                    "deadline": _format_deadline(src["deadline"]),
+                                    "kecocokan_persen": score,
+                                    "catatan_kurang_cocok": note,
+                                    "kekurangan_proyek": [
+                                        _sanitize_text(x)
+                                        for x in (r.get("kekurangan_proyek") or [])
+                                        if _sanitize_text(x)
+                                    ],
+                                    "saran_perbaikan": [
+                                        _sanitize_text(x)
+                                        for x in (r.get("saran_perbaikan") or [])
+                                        if _sanitize_text(x)
+                                    ],
+                                }
+                            )
+                        strong_recs = [
+                            x for x in normalized_recs if x["kecocokan_persen"] > 50
+                        ][:3]
+                        weak_recs = [
+                            x for x in normalized_recs if x["kecocokan_persen"] <= 50
+                        ][:3]
+                        if live_parsed.get("summary"):
+                            parsed["summary"] = live_parsed["summary"]
+                    except Exception as live_err:
+                        print(f"[LIVE IG LLM WARNING] {live_err}")
+
         if strong_recs:
             selected_recs = strong_recs
             summary_text = (
@@ -956,14 +1184,15 @@ async def ask_ai_student(
             )
             awaiting_confirm = False
         else:
-            if not weak_recs:
+            if not weak_recs and competitions:
                 weak_recs = _build_fallback_recommendations(
                     competitions, excluded_set, limit=3, default_score=42
                 )
             selected_recs = []
             summary_text = (
-                "Mohon maaf, di database EduMate AI belum ada lomba aktif (deadline <= 30 hari) "
-                "dengan kecocokan di atas 50% yang cukup relevan untuk proyek Anda. "
+                "Mohon maaf, baik di database EduMate AI maupun hasil pencarian langsung "
+                "Instagram belum ada lomba aktif (deadline <= 30 hari) dengan kecocokan "
+                "di atas 50% yang cukup relevan untuk proyek Anda. "
                 'Jika tetap ingin melihat opsi <= 50% beserta catatannya, ketik "rekomendasikan".'
             )
             stored_response = PENDING_LOW_PREFIX + json.dumps(
