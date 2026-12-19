@@ -419,10 +419,6 @@ async def fetch_and_store_instagram_competitions(
                 }
             )
 
-        if force_refresh and valid_candidates:
-            db.query(Competition).delete()
-            db.commit()
-
         new_count = 0
         updated_count = 0
 
@@ -450,20 +446,24 @@ async def fetch_and_store_instagram_competitions(
                 print(f"[APIFY WARNING] Gagal menyimpan item: {item_err}")
                 continue
 
+        # Hanya hapus lomba yang deadlinenya sudah lewat; lomba lama <= 90 hari tetap dipertahankan
         now_naive = now.replace(tzinfo=None)
-        max_naive = max_deadline.replace(tzinfo=None)
-        db.query(Competition).filter(
-            (Competition.deadline < now_naive) | (Competition.deadline > max_naive)
-        ).delete(synchronize_session=False)
+        deleted_expired = (
+            db.query(Competition)
+            .filter(Competition.deadline < now_naive)
+            .delete(synchronize_session=False)
+        )
         db.commit()
 
         return {
             "message": (
                 f"Sinkronisasi selesai: {new_count} baru, "
-                f"{updated_count} diperbarui, {skipped_count} dilewati."
+                f"{updated_count} diperbarui, {deleted_expired} kadaluwarsa dihapus, "
+                f"{skipped_count} dilewati."
             ),
             "new_count": new_count,
             "updated_count": updated_count,
+            "deleted_expired": deleted_expired,
             "skipped_count": skipped_count,
         }
 
