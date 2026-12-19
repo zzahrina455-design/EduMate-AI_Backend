@@ -14,6 +14,16 @@ SECRET_KEY = "super_secret_key_edumate_ai_2026"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
+CAMPUS_DOMAINS = (".ac.id", ".edu")
+
+
+def is_campus_email(email: str) -> bool:
+    email_clean = email.strip().lower()
+    if "@" not in email_clean:
+        return False
+    domain = email_clean.split("@", 1)[1]
+    return any(domain.endswith(ext) for ext in CAMPUS_DOMAINS)
+
 
 def hash_password(password: str) -> str:
     salt = bcrypt.gensalt()
@@ -29,33 +39,32 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(
-        minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
 @router.post("/register")
 def register(user_data: UserRegister, db: Session = Depends(get_db)):
-    existing_user = db.query(User).filter(
-        User.email == user_data.email).first()
+    email_clean = user_data.email.strip().lower()
+    existing_user = db.query(User).filter(User.email == email_clean).first()
     if existing_user:
         raise HTTPException(status_code=400, detail="Email sudah terdaftar.")
 
-    email_lower = user_data.email.lower()
+    requested_role = (getattr(user_data, "role", "") or "").strip().lower()
 
-    # Logika penentuan role (Dosen sudah dihapus)
-    if email_lower == "admin@edumate_ai.id" or "admin" in email_lower:
+    if email_clean == "admin@edumate_ai.id":
         assigned_role = "admin"
+    elif is_campus_email(email_clean):
+        assigned_role = "dosen" if requested_role == "dosen" else "mahasiswa"
     else:
-        assigned_role = "mahasiswa"
+        assigned_role = "siswa"
 
     hashed_pw = hash_password(user_data.password)
 
-    # Nama yang diinput otomatis tersimpan dan jadi data dasar profil
     new_user = User(
         name=user_data.name,
-        email=user_data.email,
+        email=email_clean,
         password=hashed_pw,
         role=assigned_role,
     )
@@ -77,7 +86,8 @@ def register(user_data: UserRegister, db: Session = Depends(get_db)):
 
 @router.post("/login")
 def login(user_data: UserLogin, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == user_data.email).first()
+    email_clean = user_data.email.strip().lower()
+    user = db.query(User).filter(User.email == email_clean).first()
 
     if not user or not verify_password(user_data.password, user.password):
         raise HTTPException(
@@ -85,7 +95,8 @@ def login(user_data: UserLogin, db: Session = Depends(get_db)):
             detail="Email atau password salah.",
         )
 
-    token = create_access_token({"sub": user.email, "role": user.role})
+    role_normalized = (user.role or "siswa").strip().lower()
+    token = create_access_token({"sub": user.email, "role": role_normalized})
 
     return {
         "access_token": token,
@@ -94,6 +105,6 @@ def login(user_data: UserLogin, db: Session = Depends(get_db)):
             "id": user.id,
             "name": user.name,
             "email": user.email,
-            "role": user.role,
+            "role": role_normalized,
         },
     }

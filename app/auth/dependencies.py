@@ -39,12 +39,12 @@ def get_current_user(
 
 
 def get_current_admin_user(
-        current_user: User = Depends(get_current_user)) -> User:
-    user_role = str(
-        current_user.role).strip().lower() if current_user.role else ""
+    current_user: User = Depends(get_current_user),
+) -> User:
+    user_role = str(current_user.role).strip().lower() if current_user.role else ""
     if user_role != "admin":
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="Akses ditolak. Fitur ini hanya untuk Admin.",
         )
     return current_user
