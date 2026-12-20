@@ -53,7 +53,7 @@ def register(user_data: UserRegister, db: Session = Depends(get_db)):
 
     requested_role = (getattr(user_data, "role", "") or "").strip().lower()
 
-    if email_clean == "admin@edumate_ai.id":
+    if email_clean == "admin@edumate-ai.id":
         assigned_role = "admin"
     elif is_campus_email(email_clean):
         assigned_role = "dosen" if requested_role == "dosen" else "mahasiswa"
