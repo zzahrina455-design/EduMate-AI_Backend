@@ -1,20 +1,33 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-import bcrypt
+import os
 from datetime import datetime, timedelta, timezone
+import bcrypt
+from fastapi import APIRouter, Depends, HTTPException, status
 from jose import jwt
+from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.models.models import User
-from app.schemas.schemas import UserRegister, UserLogin
+from app.schemas.schemas import UserLogin, UserRegister
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
-SECRET_KEY = "super_secret_key_edumate_ai_2026"
+SECRET_KEY = os.getenv("SECRET_KEY", "super_secret_key_edumate_ai_2026")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
 CAMPUS_DOMAINS = (".ac.id", ".edu")
+ADMIN_DOMAINS = ("edumate-ai.id",)
+LEGACY_ADMIN_EMAILS = {"admin@edumate_ai.id"}
+
+
+def is_admin_email(email: str) -> bool:
+    email_clean = email.strip().lower()
+    if email_clean in LEGACY_ADMIN_EMAILS:
+        return True
+    if "@" not in email_clean:
+        return False
+    domain = email_clean.split("@", 1)[1]
+    return domain in ADMIN_DOMAINS
 
 
 def is_campus_email(email: str) -> bool:
@@ -51,12 +64,10 @@ def register(user_data: UserRegister, db: Session = Depends(get_db)):
     if existing_user:
         raise HTTPException(status_code=400, detail="Email sudah terdaftar.")
 
-    requested_role = (getattr(user_data, "role", "") or "").strip().lower()
-
-    if email_clean == "admin@edumate-ai.id":
+    if is_admin_email(email_clean):
         assigned_role = "admin"
     elif is_campus_email(email_clean):
-        assigned_role = "dosen" if requested_role == "dosen" else "mahasiswa"
+        assigned_role = "mahasiswa"
     else:
         assigned_role = "siswa"
 
@@ -96,6 +107,12 @@ def login(user_data: UserLogin, db: Session = Depends(get_db)):
         )
 
     role_normalized = (user.role or "siswa").strip().lower()
+    if is_admin_email(email_clean) and role_normalized != "admin":
+        role_normalized = "admin"
+        user.role = "admin"
+        db.commit()
+        db.refresh(user)
+
     token = create_access_token({"sub": user.email, "role": role_normalized})
 
     return {
