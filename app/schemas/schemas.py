@@ -1,5 +1,5 @@
 from pydantic import BaseModel, EmailStr
-from typing import Optional, List
+from typing import Optional, List, Any
 from datetime import datetime
 
 # ==========================================
@@ -113,3 +113,17 @@ class UserActivityResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+# ==========================================
+# 4. PRACTICE / VIDEO REVIEW HISTORY SCHEMAS
+# ==========================================
+
+
+class PracticeHistoryItem(BaseModel):
+    id: int
+    type: str = "practice"
+    filename: Optional[str] = None
+    mode: str
+    created_at: datetime
+    feedback: dict[str, Any]
